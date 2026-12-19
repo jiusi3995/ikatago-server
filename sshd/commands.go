@@ -3,23 +3,24 @@ package sshd
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
-	"io/ioutil"
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/gliderlabs/ssh"
 	"github.com/jessevdk/go-flags"
 	"github.com/kinfkong/ikatago-server/config"
-	"github.com/kinfkong/ikatago-server/event"
 	"github.com/kinfkong/ikatago-server/katago"
 	"github.com/kinfkong/ikatago-server/model"
 	"github.com/kinfkong/ikatago-server/preload"
 	"github.com/kinfkong/ikatago-server/utils"
 )
+
+const maxUploadedConfigBytes = 256 * 1024
 
 func init() {
 	RegisterCommandHandler("run-katago", runKatago)
@@ -29,16 +30,68 @@ func init() {
 	RegisterCommandHandler("view-config", viewConfig)
 }
 
+type gtpStreamSink struct {
+	session   ssh.Session
+	gtpWriter *katago.GTPWriter
+	stderr    io.Writer
+	closeOnce sync.Once
+}
+
+func (g *gtpStreamSink) WriteStdout(p []byte) error {
+	return g.gtpWriter.Write(p)
+}
+
+func (g *gtpStreamSink) WriteStderr(p []byte) error {
+	_, err := g.stderr.Write(p)
+	return err
+}
+
+func (g *gtpStreamSink) Close() error {
+	var err error
+	g.closeOnce.Do(func() {
+		err = g.gtpWriter.Close()
+	})
+	return err
+}
+
+type rawStreamSink struct {
+	session ssh.Session
+	stderr  io.Writer
+}
+
+func (r *rawStreamSink) WriteStdout(p []byte) error {
+	_, err := r.session.Write(p)
+	return err
+}
+
+func (r *rawStreamSink) WriteStderr(p []byte) error {
+	_, err := r.stderr.Write(p)
+	return err
+}
+
+func (r *rawStreamSink) Close() error {
+	return nil
+}
+
 func preloadKatagoWithSession(session ssh.Session, args ...string) (*SSHCommandHandlerResult, error) {
-	return PreloadKatago(session.Environ(), args...)
+	if _, err := PreloadKatago(nil, args...); err != nil {
+		return nil, err
+	}
+	return nil, nil
 }
 
 type queryServerOptsType struct {
 	EngineType *string `long:"engine-type" description:"the enginetype, go or gomoku" default:"go"`
+	ForceNode  *string `long:"force-node" description:"cluster routing flag"`
+	GpuType    *string `long:"gpu-type" description:"cluster gpu type flag"`
+	Token      *string `long:"token" description:"cluster token flag"`
 }
 
 type scpOptsType struct {
 	EngineType *string `long:"engine-type" description:"the enginetype, go or gomoku" default:"go"`
+	ForceNode  *string `long:"force-node" description:"cluster routing flag"`
+	GpuType    *string `long:"gpu-type" description:"cluster gpu type flag"`
+	Token      *string `long:"token" description:"cluster token flag"`
 }
 
 func PreloadKatago(envs []string, args ...string) (*SSHCommandHandlerResult, error) {
@@ -54,117 +107,85 @@ func PreloadKatago(envs []string, args ...string) (*SSHCommandHandlerResult, err
 		return nil, errors.New("invalid_engine_type")
 	}
 	readyChecker := katagoManager.CreateKatagoReadyCheker(parsedOpts.SubCommandType)
+	launchKey := preload.BuildLaunchKey(cmd, parsedOpts.ExtraEnvs)
 
-	err = preload.GetService().PreloadCmd(extraInfo, readyChecker, cmd)
-	if err != nil {
+	if err := preload.GetService().PreloadCmd(preload.PreloadArgs{
+		Cmd:             cmd,
+		LaunchKey:       launchKey,
+		ExtraInfo:       extraInfo,
+		ClientID:        clientID,
+		ExclusiveDevice: parsedOpts.ExclusiveDevice,
+		ReadyChecker:    readyChecker,
+	}); err != nil {
 		log.Printf("ERROR failed to preload run katago cmd: %v", err)
 		return nil, err
 	}
 	return &SSHCommandHandlerResult{
 		ExtraInfo: extraInfo,
-		Cmd:       cmd,
 		ClientID:  clientID,
 	}, nil
 }
 
 func runKatago(session ssh.Session, args ...string) (*SSHCommandHandlerResult, error) {
-
 	username := session.User()
-	parsedOpts, cmd, err := CreateRunKatagoCmd("customer", &username, session.Environ(), args...)
+	parsedOpts, cmd, err := CreateRunKatagoCmd("customer", &username, nil, args...)
 	if err != nil {
 		return nil, err
 	}
-	extraInfo := parsedOpts.RunkatagoOpts.ExtraInfo
-	clientID := parsedOpts.RunkatagoOpts.ClientID
-	//log.Printf("GOt client ID: %s", clientID)
 	katagoManager := katago.GetManager(parsedOpts.RunkatagoOpts.EngineType)
 	if katagoManager == nil {
 		return nil, errors.New("invalid_engine_type")
 	}
 	readyChecker := katagoManager.CreateKatagoReadyCheker(parsedOpts.SubCommandType)
-	if readyChecker != nil {
-		readyChecker.OnReady = func() {
-			log.Printf("INFO katago is ready: Detected by checker\n")
-			go event.GetService().Publish(event.EventCommandReady, cmd)
+	launchKey := preload.BuildLaunchKey(cmd, parsedOpts.ExtraEnvs)
+	resumeKey := preload.BuildResumeKey(username, launchKey)
+
+	bypassGTP := parsedOpts.SubCommandType == "analysis" || parsedOpts.SubCommandType == "benchmark"
+	refreshInterval := parsedOpts.RunkatagoOpts.RefreshInterval
+	compress := parsedOpts.RunkatagoOpts.Compress
+	transmitMoveNum := parsedOpts.RunkatagoOpts.TransmitMoveNum
+
+	newSink := func() preload.StreamSink {
+		if bypassGTP {
+			return &rawStreamSink{
+				session: session,
+				stderr:  session.Stderr(),
+			}
+		}
+		gw := katago.NewGTPWriter(session)
+		gw.MinRefreshCentSecond = refreshInterval
+		gw.Compression = compress
+		gw.NumOfTransmitMoves = transmitMoveNum
+		return &gtpStreamSink{
+			session:   session,
+			gtpWriter: gw,
+			stderr:    session.Stderr(),
 		}
 	}
-	cmd.Stdin = session
-	stderrReader, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, err
+
+	spec := &preload.SessionSpec{
+		Cmd:             cmd,
+		SubCommandType:  parsedOpts.SubCommandType,
+		LaunchKey:       launchKey,
+		ResumeKey:       resumeKey,
+		Username:        username,
+		ExtraInfo:       parsedOpts.RunkatagoOpts.ExtraInfo,
+		ClientID:        parsedOpts.RunkatagoOpts.ClientID,
+		ExclusiveDevice: parsedOpts.ExclusiveDevice,
+		ReadyChecker:    readyChecker,
+		NewSink:         newSink,
 	}
-	sessionStderr := session.Stderr()
-	reader, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	gtpWriter := katago.NewGTPWriter(session)
-	gtpWriter.MinRefreshCentSecond = parsedOpts.RunkatagoOpts.RefreshInterval
-	gtpWriter.Compression = parsedOpts.RunkatagoOpts.Compress
-	gtpWriter.NumOfTransmitMoves = parsedOpts.RunkatagoOpts.TransmitMoveNum
-	go func() {
-		defer reader.Close()
-		buffer := make([]byte, 1024*10)
-		for {
-			n, err := reader.Read(buffer)
-			if err != nil {
-				if err == io.EOF {
-					// done
-					// log.Printf("DEBUG end reading4")
-					break
-				} else {
-					log.Printf("ERROR failed read buffer4: %+v\n", err)
-					break
-				}
-			}
-			if n > 0 {
-				if readyChecker != nil {
-					readyChecker.AppendContent("stdout", string(buffer[:n]))
-				}
-			}
-			// write to the session
-			gtpWriter.Write(buffer[:n])
-		}
-		// fmt.Printf("======== Ended for reader\n")
-		session.Exit(0)
-	}()
-	go func() {
-		defer stderrReader.Close()
-		buffer := make([]byte, 1024*10)
-		for {
-			n, err := stderrReader.Read(buffer)
-			if err != nil {
-				if err == io.EOF {
-					// done
-					// log.Printf("DEBUG end reading4")
-					break
-				} else {
-					log.Printf("ERROR failed read buffer4: %+v\n", err)
-					break
-				}
-			}
-			if n > 0 {
-				if readyChecker != nil {
-					readyChecker.AppendContent("stderr", string(buffer[:n]))
-				}
-			}
-			event.GetService().Publish(event.EventCommandStderrOutput, cmd, string(buffer[:n]))
-			// write to the session
-			sessionStderr.Write(buffer[:n])
-		}
-		// fmt.Printf("========= Ended for stderrReader\n")
-	}()
+
 	return &SSHCommandHandlerResult{
-		ExtraInfo: extraInfo,
-		Cmd:       cmd,
-		ClientID:  clientID,
+		ExtraInfo:   parsedOpts.RunkatagoOpts.ExtraInfo,
+		ClientID:    parsedOpts.RunkatagoOpts.ClientID,
+		SessionSpec: spec,
 	}, nil
 }
 
 func queryServer(session ssh.Session, args ...string) (*SSHCommandHandlerResult, error) {
 	queryServerOpts := queryServerOptsType{}
-	_, err := flags.ParseArgs(&queryServerOpts, args)
-	if err != nil {
+	if _, err := flags.ParseArgs(&queryServerOpts, args); err != nil {
 		log.Printf("ERROR: %v", err)
 		return nil, err
 	}
@@ -175,6 +196,8 @@ func queryServer(session ssh.Session, args ...string) (*SSHCommandHandlerResult,
 	kataNames := make([]model.ServerInfoItem, 0)
 	kataConfigs := make([]model.ServerInfoItem, 0)
 	kataWeights := make([]model.ServerInfoItem, 0)
+	kataHumanWeights := make([]model.ServerInfoItem, 0)
+
 	for _, bin := range katagoManager.Bins {
 		if !katagoManager.IsAvailableResource(bin) {
 			continue
@@ -187,7 +210,7 @@ func queryServer(session ssh.Session, args ...string) (*SSHCommandHandlerResult,
 			Description: bin.Description,
 		})
 	}
-	for _, weight := range katagoManager.Weights {
+	for _, weight := range katagoManager.GetWeightsSnapshot() {
 		if !katagoManager.IsAvailableResource(weight) {
 			continue
 		}
@@ -197,6 +220,18 @@ func queryServer(session ssh.Session, args ...string) (*SSHCommandHandlerResult,
 		kataWeights = append(kataWeights, model.ServerInfoItem{
 			Name:        weight.Name,
 			Description: weight.Description,
+		})
+	}
+	for _, hw := range katagoManager.GetHumanWeightsSnapshot() {
+		if !katagoManager.IsAvailableResource(hw) {
+			continue
+		}
+		if hw.Display != nil && !*hw.Display {
+			continue
+		}
+		kataHumanWeights = append(kataHumanWeights, model.ServerInfoItem{
+			Name:        hw.Name,
+			Description: hw.Description,
 		})
 	}
 	for _, configItem := range katagoManager.Configs {
@@ -211,24 +246,29 @@ func queryServer(session ssh.Session, args ...string) (*SSHCommandHandlerResult,
 			Description: configItem.Description,
 		})
 	}
-	useGPUs := config.GetConfig().GetString("useGPUs")
-	isCPU := config.GetConfig().GetBool("isCPU")
+
+	useGPUs := config.GetUseGPUs()
+	isCPU := false
+	if config.GetConfig() != nil {
+		isCPU = config.GetConfig().GetBool("isCPU")
+	}
 	serverInfo := model.ServerInfo{
-		ServerVersion:      utils.ServerVersion,
-		SupportKataNames:   kataNames,
-		SupportKataConfigs: kataConfigs,
-		SupportKataWeights: kataWeights,
-		DefaultKataWeight:  katagoManager.DefaultWeightName,
-		DefaultKataConfig:  katagoManager.DefaultConfigName,
-		DefaultKataName:    katagoManager.DefaultBinName,
-		GPUs:               utils.GetGPUInfoFilterByUseGPUs(isCPU, &useGPUs),
+		ServerVersion:           utils.ServerVersion,
+		SupportKataNames:        kataNames,
+		SupportKataConfigs:      kataConfigs,
+		SupportKataWeights:      kataWeights,
+		SupportKataHumanWeights: kataHumanWeights,
+		DefaultKataWeight:       katagoManager.DefaultWeightName,
+		DefaultKataConfig:       katagoManager.DefaultConfigName,
+		DefaultKataName:         katagoManager.DefaultBinName,
+		GPUs:                    utils.GetGPUInfoFilterByUseGPUs(isCPU, &useGPUs),
 	}
 	b, err := json.Marshal(serverInfo)
 	if err != nil {
 		log.Printf("ERROR failed to json the server info: %v\n", err)
 		return nil, err
 	}
-	io.WriteString(session, string(b))
+	_, _ = io.WriteString(session, string(b))
 	return nil, nil
 }
 
@@ -239,14 +279,15 @@ func viewConfig(session ssh.Session, args ...string) (*SSHCommandHandlerResult, 
 		log.Printf("ERROR failed to parse katago command: %+v\n", err)
 		return nil, err
 	}
-	if parsedOpts.ConfigFile == nil {
+	if parsedOpts.ConfigFile == nil || strings.TrimSpace(*parsedOpts.ConfigFile) == "" {
 		log.Printf("ERROR failed to get config file")
+		return nil, errors.New("no_config_file")
 	}
-	b, err := ioutil.ReadFile(*parsedOpts.ConfigFile)
+	b, err := os.ReadFile(*parsedOpts.ConfigFile)
 	if err != nil {
 		return nil, err
 	}
-	io.WriteString(session, string(b))
+	_, _ = session.Write(b)
 	return nil, nil
 }
 
@@ -255,37 +296,93 @@ func copyConfig(session ssh.Session, args ...string) (*SSHCommandHandlerResult, 
 		return nil, errors.New("no_target_file_name")
 	}
 	scpOpts := scpOptsType{}
-	_, err := flags.ParseArgs(&scpOpts, args)
+	posArgs, err := flags.ParseArgs(&scpOpts, args)
 	if err != nil {
-		log.Printf("ERROR failed to parse kagato args: %+v\n", args)
+		log.Printf("ERROR failed to parse scp args: %+v\n", args)
 		return nil, errors.New("invalid_command_args")
+	}
+	if len(posArgs) == 0 {
+		return nil, errors.New("no_target_file_name")
+	}
+	cleanName, err := katago.ValidateCustomConfigName(posArgs[0])
+	if err != nil {
+		return nil, err
+	}
+	uname := strings.TrimSpace(session.User())
+	if !validUsernameRegex.MatchString(uname) {
+		return nil, errors.New("invalid_username")
 	}
 
 	katagoManager := katago.GetManager(scpOpts.EngineType)
 	if katagoManager == nil {
 		return nil, errors.New("invalid_engine_type")
 	}
-	outputDir := fmt.Sprintf("%s/%s", katagoManager.CustomConfigDir, session.User())
-	if _, err := os.Stat(outputDir); os.IsNotExist(err) {
-		os.MkdirAll(outputDir, 0755)
+	outputDir := filepath.Join(katagoManager.CustomConfigDir, uname)
+	if err := os.MkdirAll(outputDir, 0755); err != nil {
+		log.Printf("ERROR failed to create custom config dir %s: %+v\n", outputDir, err)
+		return nil, err
 	}
-	outputFile := fmt.Sprintf("%s/%s", outputDir, args[0])
 
-	buf := new(strings.Builder)
-	_, err = io.Copy(buf, session)
+	data, err := io.ReadAll(io.LimitReader(session, maxUploadedConfigBytes+1))
 	if err != nil {
 		log.Printf("ERROR failed to read session: %+v\n", err)
 		return nil, err
 	}
-	err = ioutil.WriteFile(outputFile, []byte(buf.String()), 0644)
+	if len(data) > maxUploadedConfigBytes {
+		return nil, errors.New("file_too_large")
+	}
+
+	tmpFile, err := os.CreateTemp(outputDir, ".scp-*.tmp")
 	if err != nil {
-		log.Printf("ERROR failed to write file: %+v\n", err)
+		return nil, err
+	}
+	tmpName := tmpFile.Name()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpName)
+		return nil, err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return nil, err
+	}
+	_ = os.Chmod(tmpName, 0644)
+
+	outputFile := filepath.Join(outputDir, cleanName)
+	if err := os.Rename(tmpName, outputFile); err != nil {
+		_ = os.Remove(tmpName)
+		log.Printf("ERROR failed to move uploaded file: %+v\n", err)
 		return nil, err
 	}
 	return nil, nil
 }
 
-func CreateRunKatagoCmd(usage string, username *string, envs []string, args ...string) (*katago.ParsedRunKatagoCmd, *exec.Cmd, error) {
+func mergeEnv(base []string, layers ...[]string) []string {
+	index := make(map[string]int, len(base)+8)
+	merged := make([]string, 0, len(base)+8)
+	apply := func(items []string) {
+		for _, item := range items {
+			eq := strings.IndexByte(item, '=')
+			if eq <= 0 {
+				continue
+			}
+			key := item[:eq]
+			if pos, ok := index[key]; ok {
+				merged[pos] = item
+			} else {
+				index[key] = len(merged)
+				merged = append(merged, item)
+			}
+		}
+	}
+	apply(base)
+	for _, layer := range layers {
+		apply(layer)
+	}
+	return merged
+}
+
+func CreateRunKatagoCmd(usage string, username *string, trustedEnvs []string, args ...string) (*katago.ParsedRunKatagoCmd, *exec.Cmd, error) {
 	log.Printf("katago cmd args: %+v", args)
 	parsedOpts, err := katago.ParseRunKatagoCmd(username, args...)
 	if err != nil {
@@ -296,17 +393,12 @@ func CreateRunKatagoCmd(usage string, username *string, envs []string, args ...s
 	if katagoManager == nil {
 		return parsedOpts, nil, errors.New("invalid_engine_type")
 	}
-	cmd, err := katagoManager.Run(parsedOpts.Bin, parsedOpts.Subcommands)
-
+	cmd, err := katagoManager.RunParsed(parsedOpts)
 	if err != nil {
 		return parsedOpts, nil, err
 	}
 
 	log.Printf("INFO running command for [%s]: %s", usage, cmd.Args)
-	allEnvs := make([]string, 0)
-	allEnvs = append(allEnvs, cmd.Env...)
-	allEnvs = append(allEnvs, envs...)
-	allEnvs = append(allEnvs, katagoManager.RunEnvs...)
-	cmd.Env = allEnvs
+	cmd.Env = mergeEnv(cmd.Env, trustedEnvs, katagoManager.RunEnvs, parsedOpts.ExtraEnvs)
 	return parsedOpts, cmd, nil
 }

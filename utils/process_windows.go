@@ -6,19 +6,26 @@ package utils
 import (
 	"os/exec"
 	"strconv"
+
+	ps "github.com/mitchellh/go-ps"
 )
 
+func ConfigureCmdProcessGroup(cmd *exec.Cmd) {
+	// No-op on Windows; KillProcessAndChildren uses taskkill /T
+}
+
 func KillProcessAndChildren(pid int) error {
+	if pid <= 0 {
+		return nil
+	}
 	killCmd := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid))
-	return killCmd.Run()
-}
-
-func SubProcessMaxMemory(pid int) (float64, int, error) {
-	// not supported yet
-	return 0, 0, nil
-}
-
-func SubProcessMaxCPU(pid int) (float64, int, error) {
-	// not supported yet
-	return 0, 0, nil
+	err := killCmd.Run()
+	evictCPUCache(int32(pid))
+	if err != nil {
+		if proc, findErr := ps.FindProcess(pid); findErr == nil && proc == nil {
+			return nil
+		}
+		return err
+	}
+	return nil
 }

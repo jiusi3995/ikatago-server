@@ -2,28 +2,34 @@ package storage
 
 import (
 	"encoding/json"
-	"io/ioutil"
+	"errors"
+	"io"
 	"log"
 	"strings"
+	"time"
 
 	aliynOss "github.com/aliyun/aliyun-oss-go-sdk/oss"
 	"github.com/kinfkong/ikatago-server/model"
+	"github.com/kinfkong/ikatago-server/utils"
 )
 
 type Oss struct {
-	BucketEndpoint string `json:"bucketEndpoint"`
-	BucketName     string `json:"bucketName"`
-
+	BucketEndpoint  string `json:"bucketEndpoint"`
+	BucketName      string `json:"bucketName"`
 	AccessKeyId     string `json:"accessKeyId"`
 	AccessKeySecret string `json:"accessKeySecret"`
 
 	client *aliynOss.Client
 }
 
-// Init inits it
 func (oss *Oss) Init() error {
-	// ensure to use https endpoint
-	client, err := aliynOss.New("https://"+oss.BucketEndpoint, oss.AccessKeyId, oss.AccessKeySecret)
+	httpClient := utils.NewHTTPClient(30 * time.Second)
+	client, err := aliynOss.New(
+		"https://"+oss.BucketEndpoint,
+		oss.AccessKeyId,
+		oss.AccessKeySecret,
+		aliynOss.HTTPClient(httpClient),
+	)
 	if err != nil {
 		return err
 	}
@@ -32,6 +38,9 @@ func (oss *Oss) Init() error {
 }
 
 func (oss *Oss) SaveUserSSHInfo(userSSHInfo model.SSHLoginInfo) error {
+	if oss.client == nil {
+		return errors.New("oss_client_not_initialized")
+	}
 	fileKey := "users/" + userSSHInfo.User + ".ssh.json"
 	bucket, err := oss.client.Bucket(oss.BucketName)
 	if err != nil {
@@ -44,7 +53,6 @@ func (oss *Oss) SaveUserSSHInfo(userSSHInfo model.SSHLoginInfo) error {
 			log.Printf("ERROR failed to save user to oss: %s, %+v", userSSHInfo.User, err)
 			return err
 		}
-		// not found
 	} else {
 		found = true
 	}
@@ -52,16 +60,14 @@ func (oss *Oss) SaveUserSSHInfo(userSSHInfo model.SSHLoginInfo) error {
 		defer readReader.Close()
 	}
 	if found {
-		existingBytes, err := ioutil.ReadAll(readReader)
+		existingBytes, err := io.ReadAll(io.LimitReader(readReader, 1024*1024))
 		if err != nil {
 			return err
 		}
 		existingData := model.SSHLoginInfo{}
-		err = json.Unmarshal(existingBytes, &existingData)
-		if err != nil {
-			return err
-		}
-		if existingData.Protected {
+		if err := json.Unmarshal(existingBytes, &existingData); err != nil {
+			log.Printf("WARN existing remote ssh.json for user [%s] is malformed, overwriting: %v", userSSHInfo.User, err)
+		} else if existingData.Protected {
 			log.Printf("")
 			log.Printf("==== WARNING ====")
 			log.Printf("WARN: user [%s] is PROTECTED in other platform!!! You cannot use this username, please change to another username.", userSSHInfo.User)
@@ -76,15 +82,8 @@ func (oss *Oss) SaveUserSSHInfo(userSSHInfo model.SSHLoginInfo) error {
 	}
 
 	reader := strings.NewReader(string(jsonV))
-
-	err = bucket.PutObject(fileKey, reader, aliynOss.ACL(aliynOss.ACLPublicRead))
-	if err != nil {
+	if err := bucket.PutObject(fileKey, reader, aliynOss.ACL(aliynOss.ACLPublicRead)); err != nil {
 		return err
 	}
-	/*err = bucket.SetObjectACL(fileKey, aliynOss.ACLPublicRead)
-	if err != nil {
-		return err
-	}*/
-
 	return nil
 }

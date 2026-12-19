@@ -2,7 +2,7 @@ package utils
 
 const (
 	// ServerVersion the server version
-	ServerVersion = "8.0.1"
+	ServerVersion = "8.2.0-lw"
 	// WorldURL represents the root url of the default world
 	WorldURL = "https://ikatago-fairyland.oss-cn-beijing.aliyuncs.com/world.json"
 )

@@ -1,16 +1,21 @@
 package utils
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/jaypipes/ghw"
 	"github.com/jaypipes/ghw/pkg/pci"
 	"github.com/jaypipes/pcidb"
-	"github.com/kinfkong/ikatago-server/errors"
 )
 
 type HardwareInfo struct {
@@ -19,61 +24,96 @@ type HardwareInfo struct {
 	Block  *ghw.BlockInfo  `json:"block"`
 	Memory *ghw.MemoryInfo `json:"memory"`
 }
+
 type GPUInfo struct {
 	GPUs []string `json:"gpus"`
 }
 
-var gHardwareInfo *HardwareInfo = nil
-var gGPUInfo *GPUInfo = nil
+var (
+	hardwareMu              sync.Mutex
+	gHardwareInfo           *HardwareInfo
+	gGPUInfo                *GPUInfo
+	gCPUInfo                *GPUInfo
+	sysfsPCIDir             = "/sys/bus/pci/devices"
+	disableNvidiaSMIForTest = false
+)
+
+func ResetHardwareCacheForTest() {
+	hardwareMu.Lock()
+	gHardwareInfo = nil
+	gGPUInfo = nil
+	gCPUInfo = nil
+	hardwareMu.Unlock()
+}
+
+func makeSyntheticGraphicsCard(name string) *ghw.GraphicsCard {
+	return &ghw.GraphicsCard{
+		DeviceInfo: &pci.Device{
+			Product:              &pcidb.Product{Name: name},
+			Vendor:               &pcidb.Vendor{},
+			Subsystem:            &pcidb.Product{},
+			Class:                &pcidb.Class{},
+			Subclass:             &pcidb.Subclass{},
+			ProgrammingInterface: &pcidb.ProgrammingInterface{},
+		},
+	}
+}
 
 func GetGPUInfo(useGPUs *string) []string {
+	hardwareMu.Lock()
 	if gGPUInfo != nil {
-		return gGPUInfo.GPUs
+		res := append([]string(nil), gGPUInfo.GPUs...)
+		hardwareMu.Unlock()
+		return res
 	}
-	gpuInfo := &GPUInfo{
-		GPUs: make([]string, 0),
-	}
+	hardwareMu.Unlock()
+
 	hardwareInfo := GetHardwareInfo(useGPUs)
-	if hardwareInfo == nil || hardwareInfo.GPU == nil {
-		// log.Warnf("Error getting GPU info: %v", err)
-	} else {
-		if hardwareInfo.GPU.GraphicsCards != nil {
-			for _, card := range hardwareInfo.GPU.GraphicsCards {
-				if card == nil || card.DeviceInfo == nil || card.DeviceInfo.Product == nil {
-					continue
-				}
-				gpuInfo.GPUs = append(gpuInfo.GPUs, card.DeviceInfo.Product.Name)
+	gpus := make([]string, 0)
+	if hardwareInfo != nil && hardwareInfo.GPU != nil && hardwareInfo.GPU.GraphicsCards != nil {
+		for _, card := range hardwareInfo.GPU.GraphicsCards {
+			if card == nil || card.DeviceInfo == nil || card.DeviceInfo.Product == nil {
+				continue
 			}
+			gpus = append(gpus, card.DeviceInfo.Product.Name)
 		}
 	}
-	gGPUInfo = gpuInfo
-	return gpuInfo.GPUs
+
+	hardwareMu.Lock()
+	if gGPUInfo == nil {
+		gGPUInfo = &GPUInfo{GPUs: gpus}
+	}
+	res := append([]string(nil), gGPUInfo.GPUs...)
+	hardwareMu.Unlock()
+	return res
 }
 
 func GetCPUInfo(useGPUs *string) []string {
-	if gGPUInfo != nil {
-		return gGPUInfo.GPUs
+	hardwareMu.Lock()
+	if gCPUInfo != nil {
+		res := append([]string(nil), gCPUInfo.GPUs...)
+		hardwareMu.Unlock()
+		return res
 	}
-	gpuInfo := &GPUInfo{
-		GPUs: make([]string, 0),
-	}
-	hardwareInfo := GetHardwareInfo(useGPUs)
-	if hardwareInfo == nil || hardwareInfo.CPU == nil {
-		// log.Warnf("Error getting GPU info: %v", err)
-	} else {
-		if hardwareInfo.CPU.Processors != nil {
-			for _, processor := range hardwareInfo.CPU.Processors {
-				for range processor.Cores {
-					// TODO mock
-					gpuInfo.GPUs = append(gpuInfo.GPUs, "CPU")
-					// gpuInfo.GPUs = append(gpuInfo.GPUs, processor.Model)
-				}
+	hardwareMu.Unlock()
 
+	hardwareInfo := GetHardwareInfo(useGPUs)
+	cpus := make([]string, 0)
+	if hardwareInfo != nil && hardwareInfo.CPU != nil && hardwareInfo.CPU.Processors != nil {
+		for _, processor := range hardwareInfo.CPU.Processors {
+			for range processor.Cores {
+				cpus = append(cpus, "CPU")
 			}
 		}
 	}
-	gGPUInfo = gpuInfo
-	return gpuInfo.GPUs
+
+	hardwareMu.Lock()
+	if gCPUInfo == nil {
+		gCPUInfo = &GPUInfo{GPUs: cpus}
+	}
+	res := append([]string(nil), gCPUInfo.GPUs...)
+	hardwareMu.Unlock()
+	return res
 }
 
 func GetGPUInfoFilterByUseGPUs(isCPU bool, useGPUs *string) []string {
@@ -84,35 +124,43 @@ func GetGPUInfoFilterByUseGPUs(isCPU bool, useGPUs *string) []string {
 		gpus = GetGPUInfo(useGPUs)
 	}
 
-	if useGPUs == nil || len(*useGPUs) == 0 {
-		// no constraint
+	if useGPUs == nil || strings.TrimSpace(*useGPUs) == "" {
 		return gpus
 	}
 	filteredGPUs := make([]string, 0)
 	useGPUslice := strings.Split(*useGPUs, ",")
 	for _, useGPU := range useGPUslice {
-		gpuIndex, err := strconv.Atoi(strings.TrimSpace(useGPU))
-		if err == nil && gpuIndex < len(gpus) {
+		tok := strings.TrimSpace(useGPU)
+		if tok == "" {
+			continue
+		}
+		gpuIndex, err := strconv.Atoi(tok)
+		if err == nil && gpuIndex >= 0 && gpuIndex < len(gpus) {
 			filteredGPUs = append(filteredGPUs, gpus[gpuIndex])
 		}
 	}
 	return filteredGPUs
 }
+
 func GetHardwareInfo(useGPUs *string) *HardwareInfo {
+	hardwareMu.Lock()
 	if gHardwareInfo != nil {
-		return gHardwareInfo
+		cached := gHardwareInfo
+		hardwareMu.Unlock()
+		return cached
 	}
+	hardwareMu.Unlock()
+
 	hardwareInfo := &HardwareInfo{}
 	gpu, err := interceptGPUInfo(useGPUs)
 	if gpu == nil {
-		gpu, err = ghw.GPU()
+		gpu, err = ghw.GPU(ghw.WithDisableWarnings())
 	}
-	if err != nil {
-	} else {
+	if err == nil && gpu != nil {
 		hardwareInfo.GPU = gpu
 	}
-	// check if need to override the gpu info
-	if os.Getenv("OVERRIDE_GPU_NAME") != "" {
+
+	if overrideName := os.Getenv("OVERRIDE_GPU_NAME"); overrideName != "" {
 		if hardwareInfo.GPU != nil && hardwareInfo.GPU.GraphicsCards != nil {
 			for _, card := range hardwareInfo.GPU.GraphicsCards {
 				if card == nil || card.DeviceInfo == nil || card.DeviceInfo.Product == nil {
@@ -121,188 +169,126 @@ func GetHardwareInfo(useGPUs *string) *HardwareInfo {
 				if strings.HasPrefix(card.DeviceInfo.Product.Name, "$") {
 					continue
 				}
-				card.DeviceInfo.Product.Name = os.Getenv("OVERRIDE_GPU_NAME")
+				card.DeviceInfo.Product.Name = overrideName
 			}
 		}
 	}
-	cpu, err := ghw.CPU()
-	if err != nil {
-		// log.Warnf("Error getting CPU info: %v", err)
-	} else {
+
+	if cpu, err := ghw.CPU(ghw.WithDisableWarnings()); err == nil {
 		hardwareInfo.CPU = cpu
 	}
 
-	block, err := ghw.Block()
-	if err != nil {
-		// log.Warnf("Error getting block storage info: %v", err)
-	} else {
-		hardwareInfo.Block = block
+	hardwareMu.Lock()
+	if gHardwareInfo == nil {
+		gHardwareInfo = hardwareInfo
 	}
+	cached := gHardwareInfo
+	hardwareMu.Unlock()
+	return cached
+}
 
-	memory, err := ghw.Memory()
-	if err != nil {
-		// log.Warnf("Error getting memory info: %v", err)
-	} else {
-		hardwareInfo.Memory = memory
+func detectLinuxNvidiaGPUs() []string {
+	if disableNvidiaSMIForTest {
+		return nil
 	}
-	gHardwareInfo = hardwareInfo
-	return hardwareInfo
+	smiPath, err := exec.LookPath("nvidia-smi")
+	if err != nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, smiPath, "--query-gpu=name", "--format=csv,noheader")
+	out, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+	names := make([]string, 0)
+	for _, line := range strings.Split(string(out), "\n") {
+		name := strings.TrimSpace(line)
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+func tpuNameFromDeviceID(devID string) string {
+	switch strings.ToLower(strings.TrimSpace(devID)) {
+	case "0x006e", "0x006f":
+		return "TPU v6e (PJRT)"
+	case "0x0063", "0x0064":
+		return "TPU v5e (PJRT)"
+	case "0x0062":
+		return "TPU v5p (PJRT)"
+	case "0x005e", "0x0056":
+		return "TPU v4 (PJRT)"
+	case "0x0027":
+		return "TPU v2/v3 (PJRT)"
+	default:
+		return fmt.Sprintf("TPU %s (PJRT)", strings.ToLower(strings.TrimSpace(devID)))
+	}
+}
+
+func detectLinuxTPUsFromSysfs(pciRoot string) []string {
+	entries, err := os.ReadDir(pciRoot)
+	if err != nil {
+		return nil
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	tpus := make([]string, 0)
+	for _, ent := range entries {
+		devDir := filepath.Join(pciRoot, ent.Name())
+		vendorBytes, err := os.ReadFile(filepath.Join(devDir, "vendor"))
+		if err != nil {
+			continue
+		}
+		if strings.ToLower(strings.TrimSpace(string(vendorBytes))) != "0x1ae0" {
+			continue
+		}
+		if classBytes, err := os.ReadFile(filepath.Join(devDir, "class")); err == nil {
+			cls := strings.ToLower(strings.TrimSpace(string(classBytes)))
+			if strings.HasPrefix(cls, "0x01") || strings.HasPrefix(cls, "0x02") {
+				continue
+			}
+		}
+		devBytes, err := os.ReadFile(filepath.Join(devDir, "device"))
+		if err != nil {
+			continue
+		}
+		devID := strings.TrimSpace(string(devBytes))
+		if devID == "" {
+			continue
+		}
+		tpus = append(tpus, tpuNameFromDeviceID(devID))
+	}
+	return tpus
 }
 
 func interceptGPUInfo(useGPUs *string) (*ghw.GPUInfo, error) {
 	if runtime.GOOS == "darwin" {
-		// mock for mac to make it work
 		return &ghw.GPUInfo{
 			GraphicsCards: []*ghw.GraphicsCard{
-				{
-					DeviceInfo: &pci.Device{
-						Product: &pcidb.Product{
-							Name: "Apple M1 2020",
-						},
-						Vendor:               &pcidb.Vendor{},
-						Subsystem:            &pcidb.Product{},
-						Class:                &pcidb.Class{},
-						Subclass:             &pcidb.Subclass{},
-						ProgrammingInterface: &pcidb.ProgrammingInterface{},
-					},
-				},
-				{
-					DeviceInfo: &pci.Device{
-						Product: &pcidb.Product{
-							Name: "Apple M1 2020",
-						},
-						Vendor:               &pcidb.Vendor{},
-						Subsystem:            &pcidb.Product{},
-						Class:                &pcidb.Class{},
-						Subclass:             &pcidb.Subclass{},
-						ProgrammingInterface: &pcidb.ProgrammingInterface{},
-					},
-				},
+				makeSyntheticGraphicsCard("Apple M1 2020"),
+				makeSyntheticGraphicsCard("Apple M1 2020"),
 			},
 		}, nil
-	} else if runtime.GOOS == "linux" {
-		// read from nvidia-smi
-		if useGPUs != nil && len(*useGPUs) > 0 {
-			// more specific gpus info
-			// NOTE: the sepator is , in ikatago-server but " " in ikatago-daemon
-			gpus := strings.Split(*useGPUs, ",")
-			maxGPUIndex := 0
-			for _, gpu := range gpus {
-				gpuIndex, err := GetJSONIntNumber(gpu)
-				if err != nil {
-					continue
-				}
-				if gpuIndex > maxGPUIndex {
-					maxGPUIndex = gpuIndex
-				}
+	}
+	if runtime.GOOS == "linux" {
+		if names := detectLinuxNvidiaGPUs(); len(names) > 0 {
+			cards := make([]*ghw.GraphicsCard, 0, len(names))
+			for _, name := range names {
+				cards = append(cards, makeSyntheticGraphicsCard(name))
 			}
-			gpuInfo := &ghw.GPUInfo{
-				GraphicsCards: make([]*ghw.GraphicsCard, maxGPUIndex+1),
-			}
-			for i := 0; i <= maxGPUIndex; i++ {
-				gpuInfo.GraphicsCards[i] = &ghw.GraphicsCard{
-					DeviceInfo: &pci.Device{
-						Product: &pcidb.Product{
-							Name: "$PLACEHOLDER_GPU",
-						},
-						Vendor:               &pcidb.Vendor{},
-						Subsystem:            &pcidb.Product{},
-						Class:                &pcidb.Class{},
-						Subclass:             &pcidb.Subclass{},
-						ProgrammingInterface: &pcidb.ProgrammingInterface{},
-					},
-				}
-				isUsed := false
-				for _, gpu := range gpus {
-					gpuIndex, err := GetJSONIntNumber(gpu)
-					if err != nil {
-						continue
-					}
-					if gpuIndex == i {
-						isUsed = true
-						break
-					}
-				}
-				if isUsed {
-					isError := true
-					cmd := exec.Command("bash", "-c", "nvidia-smi -q -i "+strconv.Itoa(i)+" | grep \"Product Name\" | sed \"s/.*Product Name.*:\\(.*\\)$/\\1/g\"")
-					response, err := cmd.CombinedOutput()
-					if err != nil {
-						isError = true
-					} else {
-						// parse the response
-						products := strings.Split(string(response), "\n")
-						for _, productName := range products {
-							if len(productName) == 0 {
-								continue
-							}
-							isError = false
-							name := strings.TrimSpace(productName)
-							gpuInfo.GraphicsCards[i] = &ghw.GraphicsCard{
-								DeviceInfo: &pci.Device{
-									Product: &pcidb.Product{
-										Name: name,
-									},
-									Vendor:               &pcidb.Vendor{},
-									Subsystem:            &pcidb.Product{},
-									Class:                &pcidb.Class{},
-									Subclass:             &pcidb.Subclass{},
-									ProgrammingInterface: &pcidb.ProgrammingInterface{},
-								},
-							}
-						}
-					}
-					if isError {
-						gpuInfo.GraphicsCards[i] = &ghw.GraphicsCard{
-							DeviceInfo: &pci.Device{
-								Product: &pcidb.Product{
-									Name: "$ERROR_GPU",
-								},
-								Vendor:               &pcidb.Vendor{},
-								Subsystem:            &pcidb.Product{},
-								Class:                &pcidb.Class{},
-								Subclass:             &pcidb.Subclass{},
-								ProgrammingInterface: &pcidb.ProgrammingInterface{},
-							},
-						}
-					}
-				}
-			}
-
-			return gpuInfo, nil
-		} else {
-			gpuInfo := &ghw.GPUInfo{
-				GraphicsCards: []*ghw.GraphicsCard{},
-			}
-
-			cmd := exec.Command("bash", "-c", "nvidia-smi -q | grep \"Product Name\" | sed \"s/.*Product Name.*:\\(.*\\)$/\\1/g\"")
-			response, err := cmd.CombinedOutput()
-			if err != nil {
-				return nil, errors.CreateError(400, "nvidia not supported")
-			}
-
-			// parse the response
-			products := strings.Split(string(response), "\n")
-			for _, productName := range products {
-				if len(productName) == 0 {
-					continue
-				}
-				name := strings.TrimSpace(productName)
-				gpuInfo.GraphicsCards = append(gpuInfo.GraphicsCards, &ghw.GraphicsCard{
-					DeviceInfo: &pci.Device{
-						Product: &pcidb.Product{
-							Name: name,
-						},
-						Vendor:               &pcidb.Vendor{},
-						Subsystem:            &pcidb.Product{},
-						Class:                &pcidb.Class{},
-						Subclass:             &pcidb.Subclass{},
-						ProgrammingInterface: &pcidb.ProgrammingInterface{},
-					},
-				})
-			}
-			return gpuInfo, nil
+			return &ghw.GPUInfo{GraphicsCards: cards}, nil
 		}
+		if tpus := detectLinuxTPUsFromSysfs(sysfsPCIDir); len(tpus) > 0 {
+			cards := make([]*ghw.GraphicsCard, 0, len(tpus))
+			for _, name := range tpus {
+				cards = append(cards, makeSyntheticGraphicsCard(name))
+			}
+			return &ghw.GPUInfo{GraphicsCards: cards}, nil
+		}
+		return nil, nil
 	}
 	return nil, nil
 }

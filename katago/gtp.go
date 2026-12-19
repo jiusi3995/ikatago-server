@@ -9,26 +9,43 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
-// GTPWriter gtp writer
+const maxRetainedGTPBufCap = 64 * 1024
+
+var (
+	visitsRegex      = regexp.MustCompile(`\bvisits ([0-9]+)`)
+	tailSectionRegex = regexp.MustCompile(`(?:^|\s)(rootInfo|ownership|ownershipStdev|policy|humanPolicy)(?:\s|$)`)
+)
+
 type GTPWriter struct {
-	// NumOfTransmitMoves number of transmit moves
 	NumOfTransmitMoves   int
 	MinRefreshCentSecond int
 	Compression          bool
-	writer               io.Writer
-	buffer               *bytes.Buffer
-	latestInfoWriteAt    *time.Time
+
+	mu                sync.Mutex
+	writer            io.Writer
+	buf               []byte
+	scanPos           int
+	gw                *gzip.Writer
+	zippedBuf         bytes.Buffer
+	frameBuf          bytes.Buffer
+	latestInfoWriteAt time.Time
+	hasLatestInfo     bool
+	pendingInfo       string
+	hasPending        bool
+	timer             *time.Timer
+	closed            bool
+	writeErr          error
 }
 
 type infoData struct {
-	info   string
+	body   string
 	visits int
 }
 
-// NewGTPWriter new gtp writer
 func NewGTPWriter(writer io.Writer) *GTPWriter {
 	return &GTPWriter{
 		NumOfTransmitMoves:   15,
@@ -38,129 +55,261 @@ func NewGTPWriter(writer io.Writer) *GTPWriter {
 	}
 }
 
-func (writer *GTPWriter) Write(buf []byte) {
-	if writer.buffer == nil {
-		writer.buffer = bytes.NewBuffer(buf)
-	} else {
-		writer.buffer.Write(buf)
+func (w *GTPWriter) Write(p []byte) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.closed {
+		return io.ErrClosedPipe
 	}
-	//log.Printf("DEBUG got new buffer[%v]\n", string(buf))
-	// split the whole buffer by lines
-	content := writer.buffer.String()
-	// log.Printf("DEBUG content[%v]\n", content)
-	lines := strings.Split(content, "\n")
-	if len(lines) == 0 {
-		// empty string
+	if w.writeErr != nil {
+		return w.writeErr
+	}
+	if len(p) == 0 {
+		return nil
+	}
+
+	w.buf = append(w.buf, p...)
+	start := 0
+	for {
+		searchFrom := w.scanPos
+		if searchFrom < start {
+			searchFrom = start
+		}
+		idx := bytes.IndexByte(w.buf[searchFrom:], '\n')
+		if idx < 0 {
+			break
+		}
+		nlPos := searchFrom + idx
+		line := string(w.buf[start:nlPos])
+		start = nlPos + 1
+		w.scanPos = start
+
+		if err := w.handleLineLocked(line); err != nil {
+			w.writeErr = err
+			return err
+		}
+	}
+
+	if start > 0 {
+		rem := copy(w.buf, w.buf[start:])
+		w.buf = w.buf[:rem]
+	}
+	w.scanPos = len(w.buf)
+	if len(w.buf) == 0 && cap(w.buf) > maxRetainedGTPBufCap {
+		w.buf = nil
+	}
+	return nil
+}
+
+func (w *GTPWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.closed {
+		return w.writeErr
+	}
+	if w.timer != nil {
+		w.timer.Stop()
+		w.timer = nil
+	}
+
+	if len(w.buf) > 0 && w.writeErr == nil {
+		line := string(w.buf)
+		w.buf = nil
+		w.scanPos = 0
+		if err := w.handleLineLocked(line); err != nil {
+			w.writeErr = err
+		}
+	}
+
+	if w.hasPending && w.writeErr == nil {
+		pending := w.pendingInfo
+		w.pendingInfo = ""
+		w.hasPending = false
+		if err := w.emitLineLocked(pending, true); err != nil {
+			w.writeErr = err
+		}
+	}
+
+	if w.timer != nil {
+		w.timer.Stop()
+		w.timer = nil
+	}
+	w.closed = true
+	return w.writeErr
+}
+
+func (w *GTPWriter) onTimer() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.timer = nil
+	if w.closed || !w.hasPending || w.writeErr != nil {
 		return
 	}
-	lastLine := lines[len(lines)-1]
-	totalLines := len(lines)
-	// last line is not a complete line
-	writer.buffer = bytes.NewBuffer([]byte(lastLine))
-	totalLines--
-	// log.Printf("DEBUG lines found: %v, lines sent: %v\n", len(lines), totalLines)
-
-	bufToWrite := writer.processLines(lines[:totalLines])
-
-	if len(bufToWrite) > 0 {
-		writer.writer.Write(bufToWrite)
+	line := w.pendingInfo
+	w.pendingInfo = ""
+	w.hasPending = false
+	if err := w.emitLineLocked(line, true); err != nil {
+		w.writeErr = err
+		return
 	}
+	w.latestInfoWriteAt = time.Now()
+	w.hasLatestInfo = true
 }
 
-func toGZipBuffer(buf []byte) []byte {
-	resultBuffer := bytes.NewBuffer(make([]byte, 0))
-	zippedBuffer := bytes.NewBuffer(make([]byte, 0))
-	gw, _ := gzip.NewWriterLevel(zippedBuffer, gzip.DefaultCompression)
-	gw.Write(buf)
-	gw.Close()
-
-	zipped := zippedBuffer.Bytes()
-	// log.Printf("zipped, origin len: %d, zipped len: %d\n", len(buf), len(zipped))
-	binary.Write(resultBuffer, binary.LittleEndian, uint32(len(zipped)))
-	resultBuffer.Write(zipped)
-	return resultBuffer.Bytes()
-}
-
-func (writer *GTPWriter) processLines(lines []string) []byte {
-	var buffer bytes.Buffer
-	now := time.Now()
-	for _, line := range lines {
-		processedLine := writer.processLine(line)
-		if strings.HasPrefix(processedLine, "info") {
-			// info line too fast, ignore this line
-			if writer.MinRefreshCentSecond > 0 && writer.latestInfoWriteAt != nil && writer.latestInfoWriteAt.After(now.Add(time.Millisecond*time.Duration(writer.MinRefreshCentSecond*-10))) {
-				// too fast, ignore
-				// log.Printf("DEBUG too fast, ignored info")
-			} else {
-				if writer.Compression {
-					buffer.Write([]byte{0xff})
-					buffer.Write(toGZipBuffer([]byte(processedLine)))
-				} else {
-					buffer.WriteString(processedLine)
-				}
-				buffer.WriteString("\n")
-				writer.latestInfoWriteAt = &now
+func (w *GTPWriter) handleLineLocked(rawLine string) error {
+	processed := w.processLine(rawLine)
+	if strings.HasPrefix(processed, "info ") || processed == "info" {
+		if w.MinRefreshCentSecond <= 0 {
+			return w.emitLineLocked(processed, true)
+		}
+		minInterval := time.Duration(w.MinRefreshCentSecond) * 10 * time.Millisecond
+		now := time.Now()
+		if !w.hasLatestInfo || now.Sub(w.latestInfoWriteAt) >= minInterval {
+			if w.timer != nil {
+				w.timer.Stop()
+				w.timer = nil
 			}
-		} else {
-			// write directly
-			writer.latestInfoWriteAt = nil
-			buffer.WriteString(processedLine)
-			buffer.WriteString("\n")
+			w.pendingInfo = ""
+			w.hasPending = false
+			if err := w.emitLineLocked(processed, true); err != nil {
+				return err
+			}
+			w.latestInfoWriteAt = now
+			w.hasLatestInfo = true
+			return nil
+		}
+		w.pendingInfo = processed
+		w.hasPending = true
+		if w.timer == nil {
+			wait := minInterval - now.Sub(w.latestInfoWriteAt)
+			if wait < time.Millisecond {
+				wait = time.Millisecond
+			}
+			w.timer = time.AfterFunc(wait, w.onTimer)
+		}
+		return nil
+	}
+
+	if w.hasPending {
+		if w.timer != nil {
+			w.timer.Stop()
+			w.timer = nil
+		}
+		pending := w.pendingInfo
+		w.pendingInfo = ""
+		w.hasPending = false
+		if err := w.emitLineLocked(pending, true); err != nil {
+			return err
 		}
 	}
-	return buffer.Bytes()
+	w.hasLatestInfo = false
+	return w.emitLineLocked(processed, false)
 }
 
-func (writer *GTPWriter) processLine(line string) string {
-	if !strings.HasPrefix(line, "info") {
-		return line
-	}
-	if writer.NumOfTransmitMoves == 0 {
-		return line
-	}
-	ownershipIndex := strings.Index(line, "ownership")
-	var infos []string
-	if ownershipIndex >= 0 {
-		infos = strings.Split(line[:ownershipIndex], "info")
+func (w *GTPWriter) emitLineLocked(line string, allowCompress bool) error {
+	w.frameBuf.Reset()
+	if allowCompress && w.Compression {
+		w.zippedBuf.Reset()
+		if w.gw == nil {
+			gw, err := gzip.NewWriterLevel(&w.zippedBuf, gzip.DefaultCompression)
+			if err != nil {
+				return err
+			}
+			w.gw = gw
+		} else {
+			w.gw.Reset(&w.zippedBuf)
+		}
+		if _, err := w.gw.Write([]byte(line)); err != nil {
+			return err
+		}
+		if err := w.gw.Close(); err != nil {
+			return err
+		}
+		zipped := w.zippedBuf.Bytes()
+		w.frameBuf.WriteByte(0xff)
+		var lb [4]byte
+		binary.LittleEndian.PutUint32(lb[:], uint32(len(zipped)))
+		w.frameBuf.Write(lb[:])
+		w.frameBuf.Write(zipped)
+		w.frameBuf.WriteByte('\n')
+		if w.zippedBuf.Cap() > maxRetainedGTPBufCap {
+			w.zippedBuf = bytes.Buffer{}
+		}
 	} else {
-		infos = strings.Split(line, "info")
+		w.frameBuf.WriteString(line)
+		w.frameBuf.WriteByte('\n')
 	}
-	// log.Printf("DEBUG infos found: %v\n", len(infos))
-	infoDatas := make([]infoData, 0)
-	m := regexp.MustCompile(`visits ([0-9]+)`)
-	// log.Printf("GOT LINE[%s]\r\n", line)
-	for _, info := range infos {
-		if len(info) == 0 {
+
+	data := w.frameBuf.Bytes()
+	_, err := w.writer.Write(data)
+	if w.frameBuf.Cap() > maxRetainedGTPBufCap {
+		w.frameBuf = bytes.Buffer{}
+	}
+	return err
+}
+
+func (w *GTPWriter) processLine(line string) string {
+	line = strings.TrimSuffix(line, "\r")
+	if !strings.HasPrefix(line, "info move ") {
+		return line
+	}
+	if w.NumOfTransmitMoves <= 0 {
+		return line
+	}
+
+	movesPart := line
+	tailPart := ""
+	if loc := tailSectionRegex.FindStringIndex(line); loc != nil {
+		movesPart = line[:loc[0]]
+		tailPart = strings.TrimLeft(line[loc[0]:], " \t")
+	}
+
+	parts := strings.Split(movesPart, "info move ")
+	infoDatas := make([]infoData, 0, len(parts))
+	for _, part := range parts {
+		body := strings.TrimSpace(part)
+		if body == "" {
 			continue
 		}
-		// log.Printf("GOT INFO index[%d] [%s]\r\n", i, info)
 		visits := 0
-		match := m.FindStringSubmatch(info)
-		if len(match) > 1 {
-			v, err := strconv.Atoi(match[1])
-			if err != nil {
-				v = 0
+		if match := visitsRegex.FindStringSubmatch(body); len(match) > 1 {
+			if v, err := strconv.Atoi(match[1]); err == nil {
+				visits = v
 			}
-			visits = v
 		}
 		infoDatas = append(infoDatas, infoData{
+			body:   body,
 			visits: visits,
-			info:   info,
 		})
 	}
+	if len(infoDatas) == 0 {
+		return line
+	}
+
 	sort.SliceStable(infoDatas, func(i, j int) bool {
 		return infoDatas[i].visits > infoDatas[j].visits
 	})
-	var buffer bytes.Buffer
-	for i, infoData := range infoDatas {
-		if i >= writer.NumOfTransmitMoves {
-			break
+
+	limit := w.NumOfTransmitMoves
+	if limit > len(infoDatas) {
+		limit = len(infoDatas)
+	}
+
+	var out strings.Builder
+	out.Grow(len(line))
+	for i := 0; i < limit; i++ {
+		if i > 0 {
+			out.WriteByte(' ')
 		}
-		buffer.WriteString("info")
-		buffer.WriteString(infoData.info)
+		out.WriteString("info move ")
+		out.WriteString(infoDatas[i].body)
 	}
-	if ownershipIndex >= 0 {
-		buffer.WriteString(line[ownershipIndex:])
+	if tailPart != "" {
+		out.WriteByte(' ')
+		out.WriteString(tailPart)
 	}
-	return buffer.String()
+	return out.String()
 }

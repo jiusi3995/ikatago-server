@@ -3,44 +3,80 @@ package config
 import (
 	"errors"
 	"log"
+	"net"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/kinfkong/ikatago-server/utils"
 	"github.com/spf13/viper"
 )
 
-var config *viper.Viper
+var (
+	configMu sync.RWMutex
+	config   *viper.Viper
+)
 
-// Init inits the config
 func Init(configFile *string) {
-	config = viper.New()
-
+	v := viper.New()
 	if configFile != nil {
-		config.SetConfigFile(*configFile)
+		v.SetConfigFile(*configFile)
 	}
-
-	config.SetDefault("world.url", utils.WorldURL)
-
+	v.SetDefault("world.url", utils.WorldURL)
 	if configFile != nil {
-		err := config.ReadInConfig()
+		err := v.ReadInConfig()
 		if err != nil {
 			log.Fatal("error on parsing configuration file", err)
 		}
 	}
+	SetConfig(v)
 }
 
-// GetConfig gets the configuration
+func SetConfig(v *viper.Viper) {
+	configMu.Lock()
+	config = v
+	configMu.Unlock()
+}
+
 func GetConfig() *viper.Viper {
-	return config
+	configMu.RLock()
+	v := config
+	configMu.RUnlock()
+	return v
 }
 
-// GetServerListenPort gets the server listen port
+func GetServerListenAddr() string {
+	v := GetConfig()
+	if v == nil {
+		return "0.0.0.0:2223"
+	}
+	addr := strings.TrimSpace(v.GetString("server.listen"))
+	if addr == "" {
+		return "0.0.0.0:2223"
+	}
+	return addr
+}
+
 func GetServerListenPort() (int, error) {
-	serverAddr := config.GetString("server.listen")
-	items := strings.Split(serverAddr, ":")
-	if len(items) < 2 {
+	serverAddr := GetServerListenAddr()
+	_, portStr, err := net.SplitHostPort(serverAddr)
+	if err != nil {
 		return 0, errors.New("invalid_server_addr")
 	}
-	return strconv.Atoi(items[1])
+	port, err := strconv.Atoi(strings.TrimSpace(portStr))
+	if err != nil || port < 1 || port > 65535 {
+		return 0, errors.New("invalid_server_addr")
+	}
+	return port, nil
+}
+
+func GetUseGPUs() string {
+	v := GetConfig()
+	if v == nil {
+		return ""
+	}
+	if top := strings.TrimSpace(v.GetString("useGPUs")); top != "" {
+		return top
+	}
+	return strings.TrimSpace(v.GetString("server.useGPUs"))
 }

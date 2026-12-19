@@ -3,10 +3,10 @@ package nat
 import (
 	"errors"
 	"log"
-	"strconv"
+
+	"github.com/kinfkong/ikatago-server/utils"
 )
 
-// Direct means the direct connect, don't use any nat
 type Direct struct {
 	Host string `json:"host"`
 	Port int    `json:"port"`
@@ -14,7 +14,6 @@ type Direct struct {
 
 var _ Provider = (&Direct{})
 
-// InitWithConfig inits from the config
 func (direct *Direct) InitWithConfig(configObject map[string]interface{}) error {
 	hostV, ok := configObject["host"]
 	if !ok {
@@ -22,8 +21,8 @@ func (direct *Direct) InitWithConfig(configObject map[string]interface{}) error 
 		return errors.New("missing_host")
 	}
 	host, ok := hostV.(string)
-	if !ok {
-		log.Printf("ERROR host configure should be a string")
+	if !ok || host == "" {
+		log.Printf("ERROR host configure should be a non-empty string")
 		return errors.New("invalid_host")
 	}
 	portV, ok := configObject["port"]
@@ -31,13 +30,9 @@ func (direct *Direct) InitWithConfig(configObject map[string]interface{}) error 
 		log.Printf("ERROR missing port config for the direct nat.")
 		return errors.New("missing_port")
 	}
-	port, ok := portV.(int)
-	var err error
-	if !ok {
-		port, err = strconv.Atoi(portV.(string))
-	}
-	if err != nil {
-		log.Printf("ERROR cannot convert port to a number")
+	port, err := utils.GetJSONIntNumber(portV)
+	if err != nil || port < 1 || port > 65535 {
+		log.Printf("ERROR cannot convert port to a valid port number: %v", portV)
 		return errors.New("invalid_port")
 	}
 	direct.Host = host
@@ -45,13 +40,10 @@ func (direct *Direct) InitWithConfig(configObject map[string]interface{}) error 
 	return nil
 }
 
-// RunAsync means runs async
 func (direct *Direct) RunAsync() error {
-	// does nothing
 	return nil
 }
 
-// GetInfo gets the info
 func (direct *Direct) GetInfo() (Info, error) {
 	return Info{
 		Host: direct.Host,

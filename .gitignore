@@ -13,3 +13,12 @@
 .DS_Store
 /main
 /gomoku-data
+
+# Added by ikatago Linux+Windows fork
+/bin/
+/dist/
+/dist_release/
+*.exe
+*.zip
+**/.DS_Store
+ssh_host_*_key

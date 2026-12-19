@@ -2,139 +2,171 @@ package utils
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
-	"io/ioutil"
+	"io"
 	"log"
-	"math/rand"
+	"math"
+	"math/big"
+	mrand "math/rand"
 	"net/http"
 	"os"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	myerrors "github.com/kinfkong/ikatago-server/errors"
-
 	"moul.io/http2curl"
 )
 
-var letterRunes = []rune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+const (
+	defaultHTTPTimeout   = 20 * time.Second
+	maxHTTPResponseBytes = 16 * 1024 * 1024
+)
+
+var (
+	letterRunes    = []rune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+	ignoreEnvProxy atomic.Bool
+	fallbackRandMu sync.Mutex
+	fallbackRand   = mrand.New(mrand.NewSource(time.Now().UnixNano()))
+)
+
+func SetIgnoreEnvProxy(ignore bool) {
+	ignoreEnvProxy.Store(ignore)
+}
+
+func GetIgnoreEnvProxy() bool {
+	return ignoreEnvProxy.Load()
+}
+
+func NewHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = defaultHTTPTimeout
+	}
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{Proxy: http.ProxyFromEnvironment}
+	}
+	if ignoreEnvProxy.Load() {
+		tr.Proxy = nil
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+	}
+}
 
 func RandStringRunes(n int) string {
-	rand.Seed(time.Now().UnixNano() + time.Now().UTC().UnixNano() + time.Now().UnixNano())
+	if n <= 0 {
+		return ""
+	}
 	b := make([]rune, n)
+	maxIdx := big.NewInt(int64(len(letterRunes)))
 	for i := range b {
-		b[i] = letterRunes[rand.Intn(len(letterRunes))]
+		v, err := rand.Int(rand.Reader, maxIdx)
+		if err != nil {
+			fallbackRandMu.Lock()
+			idx := fallbackRand.Intn(len(letterRunes))
+			fallbackRandMu.Unlock()
+			b[i] = letterRunes[idx]
+			continue
+		}
+		b[i] = letterRunes[v.Int64()]
 	}
 	return string(b)
 }
 
-// DoHTTPRequest Sends generic http request
+func formatCurlForError(req *http.Request) string {
+	if req == nil {
+		return ""
+	}
+	cmd, err := http2curl.GetCurlCommand(req)
+	if err != nil || cmd == nil {
+		return req.URL.String()
+	}
+	return cmd.String()
+}
+
+func doHTTPRequest(method string, reqURL string, headers map[string]string, body []byte, timeout time.Duration) (string, error) {
+	httpClient := NewHTTPClient(timeout)
+	var bodyReader io.Reader
+	if body != nil {
+		bodyReader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequest(method, reqURL, bodyReader)
+	if err != nil {
+		log.Printf("ERROR invalid http request (%s %s): %v\n", method, reqURL, err)
+		return "", errors.New("invalid_request")
+	}
+	req.Close = true
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+
+	response, err := httpClient.Do(req)
+	if err != nil {
+		log.Printf("ERROR error requesting with http: %s, error: %v\n", formatCurlForError(req), err)
+		return "", errors.New("failed_do_request")
+	}
+	defer response.Body.Close()
+
+	bodyBytes, err := io.ReadAll(io.LimitReader(response.Body, maxHTTPResponseBytes+1))
+	if err != nil {
+		log.Printf("ERROR error reading http response: %s, error: %v\n", formatCurlForError(req), err)
+		return "", errors.New("failed_read_body")
+	}
+	if len(bodyBytes) > maxHTTPResponseBytes {
+		log.Printf("ERROR http response exceeds %d bytes: %s\n", maxHTTPResponseBytes, reqURL)
+		return "", errors.New("response_too_large")
+	}
+
+	responseBody := string(bodyBytes)
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		log.Printf("ERROR error requesting with http: %s, status code: %v, response: %s\n", formatCurlForError(req), response.StatusCode, responseBody)
+		return responseBody, errors.New("invalid_status")
+	}
+	return responseBody, nil
+}
+
 func DoHTTPRequest(method string, url string, headers map[string]string, body []byte) (responseBody string, err error) {
-	httpClient := &http.Client{}
-	req, _ := http.NewRequest(method, url, bytes.NewBuffer(body))
-	req.Close = true
-	if headers != nil {
-		for k, v := range headers {
-			req.Header.Set(k, v)
-		}
-	}
-
-	command, _ := http2curl.GetCurlCommand(req)
-	// log.Printf("DEBUG sending with http: %s\n", command)
-	response, err := httpClient.Do(req)
-	if err != nil {
-		log.Printf("ERROR error requesting with http: %s, error: %v\n", command, err)
-		err = errors.New("failed_do_request")
-		return
-	}
-	bodyBytes, err := ioutil.ReadAll(response.Body)
-	response.Body.Close()
-
-	if err != nil {
-		log.Printf("ERROR error requesting with http: %s, error: %v\n", command, err)
-		err = errors.New("failed_read_body")
-		return
-	}
-
-	responseBody = string(bodyBytes)
-
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		log.Printf("ERROR error requesting with http: %s, status code: %v, response: %s\n", command, response.StatusCode, responseBody)
-		err = errors.New("invalid_status")
-		return
-	}
-
-	return
+	return doHTTPRequest(method, url, headers, body, defaultHTTPTimeout)
 }
 
-// DoHTTPRequestWithTimeout Sends generic http request
 func DoHTTPRequestWithTimeout(method string, url string, headers map[string]string, body []byte, timeout float64) (responseBody string, err error) {
-	httpClient := &http.Client{
-		Timeout: time.Duration(timeout) * time.Second,
+	dur := defaultHTTPTimeout
+	if timeout > 0 {
+		dur = time.Duration(timeout * float64(time.Second))
 	}
-	req, _ := http.NewRequest(method, url, bytes.NewBuffer(body))
-	req.Close = true
-	if headers != nil {
-		for k, v := range headers {
-			req.Header.Set(k, v)
-		}
-	}
-
-	command, _ := http2curl.GetCurlCommand(req)
-	// log.Printf("DEBUG sending with http: %s\n", command)
-	response, err := httpClient.Do(req)
-	if err != nil {
-		log.Printf("ERROR error requesting with http: %s, error: %v\n", command, err)
-		err = errors.New("failed_do_request")
-		return
-	}
-	bodyBytes, err := ioutil.ReadAll(response.Body)
-	response.Body.Close()
-
-	if err != nil {
-		log.Printf("ERROR error requesting with http: %s, error: %v\n", command, err)
-		err = errors.New("failed_read_body")
-		return
-	}
-
-	responseBody = string(bodyBytes)
-
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		log.Printf("ERROR error requesting with http: %s, status code: %v, response: %s\n", command, response.StatusCode, responseBody)
-		err = errors.New("invalid_status")
-		return
-	}
-
-	return
+	return doHTTPRequest(method, url, headers, body, dur)
 }
 
-// FileExists checks if a file exists and is not a directory before we
 func FileExists(filename string) bool {
 	info, err := os.Stat(filename)
-	if os.IsNotExist(err) {
+	if err != nil {
 		return false
 	}
 	return !info.IsDir()
 }
 
-// DirectoryExists checks if a dir exists and is not a directory before we
 func DirectoryExists(filename string) bool {
 	info, err := os.Stat(filename)
-	if os.IsNotExist(err) {
+	if err != nil {
 		return false
 	}
 	return info.IsDir()
 }
 
-// GetJSONNumber gets the json number
 func GetJSONNumber(val interface{}) (float64, error) {
 	switch v := val.(type) {
 	case bool:
 		if v {
 			return 1, nil
-		} else {
-			return 0, nil
 		}
+		return 0, nil
 	case json.Number:
 		return v.Float64()
 	case float64:
@@ -175,9 +207,8 @@ func GetJSONNumber(val interface{}) (float64, error) {
 	case *bool:
 		if v != nil && *v {
 			return 1, nil
-		} else {
-			return 0, nil
 		}
+		return 0, nil
 	case *float64:
 		if v == nil {
 			return 0, nil
@@ -188,7 +219,6 @@ func GetJSONNumber(val interface{}) (float64, error) {
 			return 0, nil
 		}
 		return GetJSONNumber(*v)
-
 	case *int:
 		if v == nil {
 			return 0, nil
@@ -214,7 +244,6 @@ func GetJSONNumber(val interface{}) (float64, error) {
 			return 0, nil
 		}
 		return GetJSONNumber(*v)
-
 	case *uint:
 		if v == nil {
 			return 0, nil
@@ -250,20 +279,18 @@ func GetJSONNumber(val interface{}) (float64, error) {
 	}
 }
 
-// GetJSONIntNumber gets the json number
 func GetJSONIntNumber(val interface{}) (int, error) {
 	f, err := GetJSONNumber(val)
 	if err != nil {
 		return 0, err
 	}
-	return (int)(f + 0.5), nil
+	return int(math.Round(f)), nil
 }
 
-// GetJSONInt64Number gets the json number
 func GetJSONInt64Number(val interface{}) (int64, error) {
 	f, err := GetJSONNumber(val)
 	if err != nil {
 		return 0, err
 	}
-	return (int64)(f + 0.5), nil
+	return int64(math.Round(f)), nil
 }

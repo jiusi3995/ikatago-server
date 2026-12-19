@@ -2,77 +2,82 @@ package sshd
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
-	"os/exec"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gliderlabs/ssh"
 	"github.com/kinfkong/ikatago-server/config"
 	"github.com/kinfkong/ikatago-server/katago"
 	"github.com/kinfkong/ikatago-server/preload"
-	"github.com/kinfkong/ikatago-server/utils"
 )
 
-// UserInfo represents the user info
+var validUsernameRegex = regexp.MustCompile(`^[0-9a-zA-Z_\-]+$`)
+
 type UserInfo struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
 }
 
 type SSHCommandHandlerResult struct {
-	ClientID  *string
-	ExtraInfo *string
-	Cmd       *exec.Cmd
+	ClientID    *string
+	ExtraInfo   *string
+	SessionSpec *preload.SessionSpec
 }
 
-// Users all the sshd users
 var Users []UserInfo
 
-// SSHCommandHandler the ssh command handler
 type SSHCommandHandler func(ssh.Session, ...string) (*SSHCommandHandlerResult, error)
 
-// Handlers all the sshd handlers
 var Handlers map[string]SSHCommandHandler = make(map[string]SSHCommandHandler)
 
-// RegisterCommandHandler registers the command handler
+var (
+	sshdMu     sync.Mutex
+	sshServer  *ssh.Server
+	sshLn      net.Listener
+	listenAddr string
+)
+
 func RegisterCommandHandler(commandName string, handler SSHCommandHandler) {
 	Handlers[commandName] = handler
 }
 
-func readUsers(filename string) []UserInfo {
-	if config.GetConfig().GetBool("clusterModeEnabled") {
-		// ignore the local users for cluster mode
-		log.Println("LOCAL USER is ignore because it is in cluster mode")
-		return make([]UserInfo, 0)
+func readUsers(filename string) ([]UserInfo, error) {
+	if config.GetConfig() != nil && config.GetConfig().GetBool("clusterModeEnabled") {
+		log.Println("LOCAL USER is ignored because it is in cluster mode")
+		return make([]UserInfo, 0), nil
+	}
+	if strings.TrimSpace(filename) == "" {
+		return make([]UserInfo, 0), nil
 	}
 	file, err := os.Open(filename)
 	if err != nil {
-		log.Fatal(err)
+		return nil, err
 	}
 	defer file.Close()
+
 	scanner := bufio.NewScanner(file)
 	result := make([]UserInfo, 0)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
-		if len(line) == 0 {
+		if len(line) == 0 || strings.HasPrefix(line, "#") {
 			continue
 		}
-		if strings.HasPrefix(line, "#") {
+		items := strings.SplitN(line, ":", 2)
+		if len(items) != 2 || items[0] == "" {
+			log.Printf("WARN: cannot read user line\n")
 			continue
 		}
-		items := strings.Split(line, ":")
-		if len(items) != 2 {
-			log.Printf("WARN: cannot read user line: %s\n", line)
-			continue
-		}
-		match, _ := regexp.MatchString("^[0-9a-zA-Z_\\-]+$", items[0])
-		if !match {
-			log.Printf("WARN: invalid user name (only digits and letters only): %s\n", items[0])
+		if !validUsernameRegex.MatchString(items[0]) {
+			log.Printf("WARN: invalid user name (only digits, letters, _ and - allowed): %s\n", items[0])
 			continue
 		}
 		result = append(result, UserInfo{
@@ -80,132 +85,206 @@ func readUsers(filename string) []UserInfo {
 			Password: items[1],
 		})
 	}
-
 	if err := scanner.Err(); err != nil {
-		log.Fatal(err)
+		return nil, err
 	}
-
-	return result
-
+	return result, nil
 }
 
-// RunAsync runs the sshd
+func GetBoundAddr() string {
+	sshdMu.Lock()
+	defer sshdMu.Unlock()
+	return listenAddr
+}
+
+func Shutdown() error {
+	sshdMu.Lock()
+	srv := sshServer
+	ln := sshLn
+	sshServer = nil
+	sshLn = nil
+	listenAddr = ""
+	sshdMu.Unlock()
+
+	if srv != nil {
+		return srv.Close()
+	}
+	if ln != nil {
+		return ln.Close()
+	}
+	return nil
+}
+
+func handleSSHSession(s ssh.Session) {
+	exitCode := 0
+	defer func() {
+		_ = s.Exit(exitCode)
+	}()
+
+	cmds := s.Command()
+	if len(cmds) == 0 {
+		_, _ = io.WriteString(s, "No command found.\n")
+		exitCode = 1
+		return
+	}
+	cmdName := cmds[0]
+	handler, ok := Handlers[cmdName]
+	if !ok {
+		_, _ = io.WriteString(s, fmt.Sprintf("command [%s] is not supported.\n", cmds[0]))
+		exitCode = 1
+		return
+	}
+	log.Printf("INFO user[%s] executing cmd: %+v\n", s.User(), cmds)
+
+	handlerResult, err := handler(s, cmds[1:]...)
+	if err != nil {
+		_, _ = io.WriteString(s, fmt.Sprintf("Something error happens...\nerr:%+v\n", err))
+		exitCode = 1
+		log.Printf("INFO user [%s] session done\n", s.User())
+		return
+	}
+
+	if handlerResult == nil || handlerResult.SessionSpec == nil {
+		log.Printf("INFO user [%s] session done\n", s.User())
+		return
+	}
+
+	sessCtx, sessCancel := context.WithCancel(context.Background())
+	defer sessCancel()
+
+	if cmdName == "run-katago" {
+		if plErr := katago.ChangePowerLimit(); plErr != nil {
+			fmt.Printf("WARNING: failed to change to power limit: %+v", plErr)
+		}
+		go func(ctx context.Context) {
+			delays := []time.Duration{10 * time.Second, 20 * time.Second, 60 * time.Second}
+			for _, d := range delays {
+				timer := time.NewTimer(d)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+					_ = katago.ChangePowerLimit()
+				}
+			}
+		}(sessCtx)
+	}
+
+	if err := preload.GetService().ExecuteSSH(s, *handlerResult.SessionSpec); err != nil {
+		log.Printf("run cmd done with error: %+v\n", err)
+		exitCode = 1
+	}
+	log.Printf("INFO user [%s] session done\n", s.User())
+}
+
 func RunAsync() error {
-	Users = readUsers(config.GetConfig().GetString("users.file"))
-	ssh.Handle(func(s ssh.Session) {
+	usersFile := ""
+	hostKeyFile := ""
+	if config.GetConfig() != nil {
+		usersFile = config.GetConfig().GetString("users.file")
+		hostKeyFile = config.GetConfig().GetString("server.hostKeyFile")
+	}
+	users, err := readUsers(usersFile)
+	if err != nil {
+		return fmt.Errorf("failed to read users file %q: %w", usersFile, err)
+	}
+	Users = users
 
-		defer s.Exit(0)
-		cmds := s.Command()
-		if len(cmds) == 0 {
-			io.WriteString(s, "No command found.\n")
-			return
-		}
-		cmdName := cmds[0]
-		handler, ok := Handlers[cmdName]
-		if !ok {
-			io.WriteString(s, fmt.Sprintf("command [%s] is not supported.\n", cmds[0]))
-			return
-		}
-		log.Printf("INFO user[%s] executing cmd: %+v\n", s.User(), cmds)
+	pubKeys, err := loadAuthorizedKeysFromConfig()
+	if err != nil {
+		return err
+	}
 
-		handlerResult, err := handler(s, cmds[1:]...)
-		if err != nil {
-			io.WriteString(s, fmt.Sprintf("Something error happens...\nerr:%+v\n", err))
-			log.Printf("INFO user [%s] session done\n", s.User())
-			return
-		}
+	if len(users) == 0 && len(pubKeys) == 0 {
+		log.Printf("WARN: no local users loaded and no auth.publicKey/publicKeyFile configured; all SSH logins will be rejected")
+	}
 
-		if handlerResult == nil || handlerResult.Cmd == nil {
-			// nothing to do
-			log.Printf("INFO user [%s] session done\n", s.User())
-			return
+	usersSnapshot := make([]UserInfo, len(users))
+	copy(usersSnapshot, users)
+	hasAnyBcrypt := false
+	for _, u := range usersSnapshot {
+		if isBcryptHash(u.Password) {
+			hasAnyBcrypt = true
+			break
 		}
-		username := s.User()
+	}
+	pubKeysSnapshot := make([]ssh.PublicKey, len(pubKeys))
+	copy(pubKeysSnapshot, pubKeys)
 
-		extCmd, err := utils.GetCmdManager().PrepareCommand(utils.PrepareCommandArgs{
-			ExtraInfo:   handlerResult.ExtraInfo,
-			Username:    &username,
-			Cmd:         handlerResult.Cmd,
-			ClientID:    handlerResult.ClientID,
-			CommandType: "katago",
-		})
-		if err != nil {
-			log.Printf("INFO user [%s] session done\n", s.User())
-			return
+	rateLimiter := NewAuthRateLimiter(LoadAuthRateLimitConfig())
+
+	var hostKeySigner ssh.Signer
+	if strings.TrimSpace(hostKeyFile) != "" {
+		signer, hkErr := LoadOrGenerateHostKey(hostKeyFile)
+		if hkErr != nil {
+			return hkErr
 		}
+		hostKeySigner = signer
+	}
 
-		// before running the command, change the power limit if possible
-		stillRunning := true
-		if cmdName == "run-katago" {
-			err = katago.ChangePowerLimit()
-			if err != nil {
-				fmt.Printf("WARNING: failed to change to power limit: %+v", err)
+	addr := config.GetServerListenAddr()
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("failed to listen sshd on %s: %w", addr, err)
+	}
+
+	srv := &ssh.Server{
+		Addr:    ln.Addr().String(),
+		Handler: handleSSHSession,
+		PasswordHandler: func(ctx ssh.Context, password string) bool {
+			ip := extractRemoteIP(ctx)
+			if rateLimiter.IsBlocked(ip) {
+				log.Printf("WARN rejected SSH password auth from rate-limited IP %s (user=%q)", ip, ctx.User())
+				return false
 			}
-			// try again after 10 seconds
-			go func() {
-				time.Sleep(10 * time.Second)
-				if stillRunning {
-					katago.ChangePowerLimit()
-				}
-				time.Sleep(20 * time.Second)
-				if stillRunning {
-					katago.ChangePowerLimit()
-				}
-				time.Sleep(60 * time.Second)
-				if stillRunning {
-					katago.ChangePowerLimit()
-				}
-			}()
-		}
-		go func() {
-			// keep checking if the client closed the connection
-			for {
-				// log.Printf("begin checking the client connection...")
-				if !stillRunning {
-					break
-				}
-				if extCmd.ClientClosed {
-					log.Printf("DETECTED client closed the connection, killing the command: %+v\n", extCmd.ID)
-					utils.GetCmdManager().KillCommand(extCmd.ID)
-				}
-				time.Sleep(1 * time.Second)
-			}
-		}()
-		err = preload.GetService().RunOrAttach(extCmd)
-		if err != nil {
-			// report failed to the cluster
-			log.Printf("run cmd done with error: %+v\n", err)
-		}
-		stillRunning = false
-		log.Printf("INFO user [%s] session done\n", username)
-	})
-
-	passwordAuthOption := ssh.PasswordAuth(func(ctx ssh.Context, password string) bool {
-		for _, userInfo := range Users {
-			if userInfo.Username == ctx.User() && userInfo.Password == password {
+			if authenticatePassword(usersSnapshot, hasAnyBcrypt, ctx.User(), password) {
+				rateLimiter.RecordSuccess(ip)
 				return true
 			}
-		}
-		return false
-	})
-	publicKeyAuthOption := ssh.PublicKeyAuth(func(ctx ssh.Context, key ssh.PublicKey) bool {
-		publicKeyInConfig := config.GetConfig().GetString("auth.publicKey")
-		if publicKeyInConfig == "" {
-			log.Printf("no public key in config")
+			rateLimiter.RecordFailure(ip, "")
+			log.Printf("WARN failed SSH password auth from IP %s (user=%q)", ip, ctx.User())
 			return false
-		}
-		pubKey, _, _, _, err := ssh.ParseAuthorizedKey([]byte(publicKeyInConfig))
-		if err != nil {
-			log.Printf("Failed to read key: %+v", err)
+		},
+		PublicKeyHandler: func(ctx ssh.Context, key ssh.PublicKey) bool {
+			ip := extractRemoteIP(ctx)
+			if rateLimiter.IsBlocked(ip) {
+				log.Printf("WARN rejected SSH pubkey auth from rate-limited IP %s (user=%q)", ip, ctx.User())
+				return false
+			}
+			if !validUsernameRegex.MatchString(ctx.User()) {
+				log.Printf("WARN: rejected public key auth for invalid username: %q", ctx.User())
+				return false
+			}
+			if len(pubKeysSnapshot) == 0 {
+				return false
+			}
+			for _, allowed := range pubKeysSnapshot {
+				if ssh.KeysEqual(allowed, key) {
+					rateLimiter.RecordSuccess(ip)
+					return true
+				}
+			}
+			if len(usersSnapshot) == 0 {
+				rateLimiter.RecordFailure(ip, ctx.SessionID())
+			}
 			return false
-		}
-		return ssh.KeysEqual(pubKey, key)
+		},
+	}
 
-	})
+	if hostKeySigner != nil {
+		srv.AddHostKey(hostKeySigner)
+	}
+
+	sshdMu.Lock()
+	sshServer = srv
+	sshLn = ln
+	listenAddr = ln.Addr().String()
+	sshdMu.Unlock()
+
 	go func() {
-		err := ssh.ListenAndServe(config.GetConfig().GetString("server.listen"), nil, passwordAuthOption, publicKeyAuthOption)
-		if err != nil {
-			log.Fatal(err)
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, ssh.ErrServerClosed) {
+			log.Printf("ERROR sshd serve stopped: %v", err)
 		}
 	}()
 	return nil

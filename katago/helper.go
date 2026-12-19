@@ -9,24 +9,23 @@ import (
 )
 
 func ChangePowerLimit() error {
-	//log.Printf("DEBUG call change power limit for katago")
+	if config.GetConfig() == nil {
+		return nil
+	}
 	enabled := config.GetConfig().GetBool("systemManager.enable")
 	if !enabled {
-		// ignore if ssytem manager not enabled
 		return nil
 	}
 	api := config.GetConfig().GetString("systemManager.api")
 	if len(api) == 0 {
-		// ignore if no api is configured
 		return nil
 	}
 	powerLimit := config.GetConfig().GetInt("systemManager.powerLimit")
 	if powerLimit <= 0 {
-		// ignore if no power limit configured
 		return nil
 	}
-	var url string = ""
-	useGPUs := config.GetConfig().GetString("useGPUs")
+	var url string
+	useGPUs := config.GetUseGPUs()
 	if len(useGPUs) == 0 {
 		url = api + "/powerLimitAllGPUs?pl=" + strconv.Itoa(powerLimit)
 	} else {
@@ -37,7 +36,6 @@ func ChangePowerLimit() error {
 		fmt.Printf("failed to do http request to url: %v, err: %v", url, err)
 		return err
 	}
-	// print the power limit response
 	fmt.Println(response)
 	return nil
 }

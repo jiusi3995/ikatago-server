@@ -2,67 +2,86 @@ package utils
 
 import (
 	"io"
-
-	"log"
-
-	"github.com/kinfkong/ikatago-server/errors"
+	"sync"
+	"sync/atomic"
 )
 
 type CloseHandler func(err error)
+
 type IOReaderWrapper struct {
 	reader         io.Reader
-	pr             io.Reader
-	pw             io.Writer
-	clientClosed   bool
+	pr             *io.PipeReader
+	pw             *io.PipeWriter
+	clientClosed   atomic.Bool
+	closeOnce      sync.Once
 	onClientClosed CloseHandler
 }
 
 func NewIOReaderWrapper(reader io.Reader) *IOReaderWrapper {
-	pr, pw := io.Pipe()
-
-	result := IOReaderWrapper{
-		reader:       reader,
-		pr:           pr,
-		pw:           pw,
-		clientClosed: false,
-	}
-	// keep reading
-	go func() {
-		buf := make([]byte, 4096)
-		var resultErr error = nil
-		for {
-			n, err := result.reader.Read(buf)
-			if err != nil {
-				resultErr = err
-				break
-			}
-			// write to the pw
-			written := 0
-			for written < n {
-				wn, err := pw.Write(buf[written:n])
-				if err != nil {
-					log.Printf("ERROR: FAILED TO WRITE: %v", err)
-					resultErr = err
-					break
-				}
-				written += wn
-			}
-			if written < n {
-				log.Printf("ERROR: failed written enough bytes: %v, %v", written, n)
-				resultErr = errors.CreateError(500, "invalid_write")
-				break
-			}
-		}
-		pr.Close()
-		pw.Close()
-		result.clientClosed = true
-		if result.onClientClosed != nil {
-			result.onClientClosed(resultErr)
-		}
-	}()
-	return &result
+	return NewIOReaderWrapperWithCallback(reader, nil)
 }
 
-func (reader *IOReaderWrapper) Read(p []byte) (n int, err error) {
-	return reader.pr.Read(p)
+func NewIOReaderWrapperWithCallback(reader io.Reader, onClientClosed CloseHandler) *IOReaderWrapper {
+	pr, pw := io.Pipe()
+	wrapper := &IOReaderWrapper{
+		reader:         reader,
+		pr:             pr,
+		pw:             pw,
+		onClientClosed: onClientClosed,
+	}
+	if reader == nil {
+		wrapper.clientClosed.Store(true)
+		_ = pw.Close()
+		if onClientClosed != nil {
+			onClientClosed(io.EOF)
+		}
+		return wrapper
+	}
+
+	go func() {
+		buf := make([]byte, 4096)
+		var resultErr error
+		for {
+			n, rerr := wrapper.reader.Read(buf)
+			if n > 0 {
+				written := 0
+				for written < n {
+					wn, werr := pw.Write(buf[written:n])
+					if werr != nil {
+						resultErr = werr
+						goto done
+					}
+					written += wn
+				}
+			}
+			if rerr != nil {
+				resultErr = rerr
+				break
+			}
+		}
+	done:
+		_ = pw.Close()
+		wrapper.clientClosed.Store(true)
+		if wrapper.onClientClosed != nil {
+			wrapper.onClientClosed(resultErr)
+		}
+	}()
+	return wrapper
+}
+
+func (w *IOReaderWrapper) Read(p []byte) (int, error) {
+	return w.pr.Read(p)
+}
+
+func (w *IOReaderWrapper) IsClosed() bool {
+	return w.clientClosed.Load()
+}
+
+func (w *IOReaderWrapper) Close() error {
+	var err error
+	w.closeOnce.Do(func() {
+		err = w.pr.Close()
+		_ = w.pw.Close()
+	})
+	return err
 }

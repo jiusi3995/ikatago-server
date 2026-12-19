@@ -4,121 +4,119 @@
 package utils
 
 import (
-	"log"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
 	ps "github.com/mitchellh/go-ps"
-	processlib "github.com/shirou/gopsutil/v3/process"
 )
 
+func ConfigureCmdProcessGroup(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	} else {
+		cmd.SysProcAttr.Setpgid = true
+	}
+}
+
+func isLinuxProcessZombie(pid int) bool {
+	if runtime.GOOS != "linux" || pid <= 0 {
+		return false
+	}
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return false
+	}
+	s := string(data)
+	idx := strings.LastIndexByte(s, ')')
+	if idx < 0 || idx+2 >= len(s) {
+		return false
+	}
+	rest := strings.TrimSpace(s[idx+1:])
+	return len(rest) > 0 && rest[0] == 'Z'
+}
+
+func hasLiveChildProcess(pid int) bool {
+	processes, err := ps.Processes()
+	if err != nil {
+		return false
+	}
+	for _, p := range processes {
+		if p.PPid() == pid && !isLinuxProcessZombie(p.Pid()) {
+			return true
+		}
+	}
+	return false
+}
+
+func signalIgnoreESRCH(target int, sig syscall.Signal) error {
+	err := syscall.Kill(target, sig)
+	if err != nil && errors.Is(err, syscall.ESRCH) {
+		return nil
+	}
+	return err
+}
+
+func killTreeBestEffort(pid int, processes []ps.Process, sig syscall.Signal, visited map[int]bool) {
+	if pid <= 0 || visited[pid] {
+		return
+	}
+	visited[pid] = true
+	for _, p := range processes {
+		if p.PPid() == pid && !visited[p.Pid()] {
+			killTreeBestEffort(p.Pid(), processes, sig, visited)
+		}
+	}
+	_ = signalIgnoreESRCH(pid, sig)
+}
+
 func KillProcessAndChildren(pid int) error {
-	processes, err := ps.Processes()
-	if err != nil {
-		log.Printf("ERROR failed to get proccesses: %+v", err)
-		return err
+	if pid <= 0 {
+		return nil
 	}
-	return _killProcessAndChildren(pid, processes)
-}
 
-func _killProcessAndChildren(pid int, procceses []ps.Process) error {
-	// kill the children first
-	for _, p := range procceses {
-		if p.PPid() == pid {
-			err := _killProcessAndChildren(p.Pid(), procceses)
-			if err != nil {
-				// log.Printf("Failed to kill process: %+v", err)
-				return err
+	pgid, pgidErr := syscall.Getpgid(pid)
+	useGroup := (pgidErr == nil && pgid == pid)
+
+	if useGroup {
+		_ = signalIgnoreESRCH(-pid, syscall.SIGTERM)
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if err := syscall.Kill(-pid, 0); errors.Is(err, syscall.ESRCH) {
+				evictCPUCache(int32(pid))
+				return nil
 			}
+			if isLinuxProcessZombie(pid) && !hasLiveChildProcess(pid) {
+				_ = signalIgnoreESRCH(-pid, syscall.SIGKILL)
+				evictCPUCache(int32(pid))
+				return nil
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		_ = signalIgnoreESRCH(-pid, syscall.SIGKILL)
+	} else {
+		if processes, err := ps.Processes(); err == nil {
+			killTreeBestEffort(pid, processes, syscall.SIGTERM, make(map[int]bool))
+			time.Sleep(200 * time.Millisecond)
+			killTreeBestEffort(pid, processes, syscall.SIGKILL, make(map[int]bool))
+		} else {
+			_ = signalIgnoreESRCH(pid, syscall.SIGTERM)
+			time.Sleep(200 * time.Millisecond)
+			_ = signalIgnoreESRCH(pid, syscall.SIGKILL)
 		}
 	}
-	// kill the current process
-	return syscall.Kill(pid, syscall.SIGKILL)
 
-}
-
-func _processMemory(pid int) (float64, error) {
-	p, err := processlib.NewProcess(int32(pid))
-	if err != nil {
-		return 0, err
+	if processes, err := ps.Processes(); err == nil {
+		killTreeBestEffort(pid, processes, syscall.SIGKILL, make(map[int]bool))
 	}
-	memoryInfo, err := p.MemoryInfo()
-	if err != nil {
-		return 0, err
-	}
-	return float64(memoryInfo.RSS) / 1024 / 1024, nil
-}
-
-func _processCPU(pid int) (float64, error) {
-	p, err := processlib.NewProcess(int32(pid))
-	if err != nil {
-		return 0, err
-	}
-	cpuInfo, err := p.Percent(time.Duration(0.5 * float64(time.Second)))
-	if err != nil {
-		return 0, err
-	}
-	return cpuInfo, nil
-}
-
-func SubProcessMaxMemory(pid int) (float64, int, error) {
-	processes, err := ps.Processes()
-	if err != nil {
-		log.Printf("ERROR failed to get proccesses: %+v", err)
-		return 0, 0, err
-	}
-	return _subProcessMaxMemory(pid, processes)
-}
-
-func _subProcessMaxMemory(pid int, procceses []ps.Process) (float64, int, error) {
-	maxMemoryPid := pid
-	maxMem, err := _processMemory(pid)
-	if err != nil {
-		return 0, 0, err
-	}
-	for _, p := range procceses {
-		if p.PPid() == pid {
-			mem, maxMemorySubPid, err := _subProcessMaxMemory(p.Pid(), procceses)
-			if err != nil {
-				// log.Printf("Failed to kill process: %+v", err)
-				return 0, 0, err
-			}
-			if mem > maxMem {
-				maxMemoryPid = maxMemorySubPid
-				maxMem = mem
-			}
-		}
-	}
-	return maxMem, maxMemoryPid, nil
-}
-
-func SubProcessMaxCPU(pid int) (float64, int, error) {
-	processes, err := ps.Processes()
-	if err != nil {
-		log.Printf("ERROR failed to get proccesses: %+v", err)
-		return 0, 0, err
-	}
-	return _subProcessMaxCPU(pid, processes)
-}
-
-func _subProcessMaxCPU(pid int, procceses []ps.Process) (float64, int, error) {
-	maxCPUPid := pid
-	maxCPU, err := _processCPU(pid)
-	if err != nil {
-		return 0, 0, err
-	}
-	for _, p := range procceses {
-		if p.PPid() == pid {
-			cpu, maxCPUSubPid, err := _subProcessMaxCPU(p.Pid(), procceses)
-			if err != nil {
-				// log.Printf("Failed to kill process: %+v", err)
-				return 0, 0, err
-			}
-			if cpu > maxCPU {
-				maxCPUPid = maxCPUSubPid
-				maxCPU = cpu
-			}
-		}
-	}
-	return maxCPU, maxCPUPid, nil
+	evictCPUCache(int32(pid))
+	return nil
 }

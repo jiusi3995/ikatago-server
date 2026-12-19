@@ -1,0 +1,42 @@
+name: Build and Test (Linux + Windows x64)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Vet (Linux & Windows)
+        run: |
+          PKGS=". ./config ./daemon ./errors ./event ./katago ./model ./nat ./platform ./precache ./preload ./report ./sshd ./storage ./utils"
+          go vet $PKGS
+          GOOS=windows GOARCH=amd64 go vet $PKGS
+
+      - name: Race Unit Tests (Linux)
+        run: go test -v -race . ./config ./daemon ./errors ./event ./katago ./model ./nat ./platform ./precache ./preload ./report ./sshd ./storage ./utils
+
+      - name: Build Linux x64 & Windows x64
+        run: |
+          mkdir -p dist/ikatago-server-linux-amd64 dist/ikatago-server-win64
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/ikatago-server-linux-amd64/ikatago-server .
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/ikatago-server-win64/ikatago-server.exe .
+          (cd dist && zip -r ikatago-server-linux-amd64.zip ikatago-server-linux-amd64)
+          (cd dist && zip -r ikatago-server-win64.zip ikatago-server-win64)
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ikatago-server-binaries
+          path: |
+            dist/ikatago-server-linux-amd64.zip
+            dist/ikatago-server-win64.zip
